@@ -6,7 +6,7 @@
 
 // Broker MQTT (Node-RED avec un noeud broker type aedes, ou Mosquitto) sur le PC 192.168.1.10
 #define NET_MQTT_URI       "mqtt://172.20.10.2:1883"
-#define NET_MQTT_CLIENT_ID "tab5-hse2"
+#define NET_MQTT_CLIENT_ID "tab5-hse1"
 
 // Securité
 #define NET_MQTT_USER "TAB_HSE"
