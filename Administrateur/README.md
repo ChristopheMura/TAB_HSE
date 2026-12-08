@@ -1,105 +1,94 @@
 # TAB_HSE — Tablette Administrateur (M5Stack Tab5)
 
-Interface de supervision qui tourne sur une **M5Stack Tab5** (ESP32-P4). Elle affiche en temps réel l'état des tablettes « postes ». Ces postes détectent les personnes et leurs EPI (casque, gilet, chaussures). L'administrateur peut **autoriser ou refuser le passage** quand un poste envoie une **demande critique**.
+Interface de supervision qui tourne sur une **M5Stack Tab5** (ESP32-P4). Elle affiche en temps réel l'état des tablettes « postes » (détection des EPI : casque, gilet, chaussures) et l'état de la porte. Quand un poste envoie une **demande critique**, l'administrateur peut **autoriser ou refuser le passage**.
+
+- **EPI complets** : la porte s'ouvre directement, sans l'administrateur.
+- **EPI manquants et bouton critique appuyé** : c'est l'administrateur qui décide.
 
 ---
 
 ## Architecture
 
 ```
-  Tab5 Poste 1 ─┐                                     ┌─ Tab5 ADMIN
-  Tab5 Poste 2 ─┼──► Broker MQTT (Mosquitto, PC) ◄────┤  (ce code)
-  Tab5 Poste N ─┘      172.20.10.2:1883               └─
+  Tab5 Poste 1 ─┐
+  Tab5 Poste N ─┼──► Broker MQTT : Node-RED (nœud aedes) ◄──► Tab5 ADMIN (ce code)
+  Porte        ─┘      172.20.10.2:1883 + authentification
 ```
 
-Tous les appareils doivent être sur **le même réseau Wi-Fi** que le broker.
+Tous les appareils doivent être sur **le même réseau Wi-Fi 2,4 GHz**.
 
 ## Topics et messages MQTT
 
 | Topic | Admin | Exemple de message |
 |---|---|---|
-| `Detection` | **lit** (subscriber) | `{"id":1,"Detection":{"Casque":true,"Gilet":false,"Chaussures":true}}` |
-| `Demande_critique` | **lit** (subscriber) | `{"id":1,"Bouton":true}` |
-| `Autorisation_critique` | **publie** (publisher) | `{"id":1,"Autorisation":true}` |
+| `Detection` | **lit** | `{"id":1,"Detection":{"Casque":true,"Gilet":false,"Chaussures":true}}` |
+| `demande` | **lit** | `{"id":1,"Bouton":true}` |
+| `DoorState` | **lit** | `{"id":1,"State":true}` (`true` = porte ouverte, `false` = fermée) |
+| `autorisation` | **publie** | `{"id":1,"Autorisation":true}` |
 
-- Le champ `id` identifie le poste, sous forme de nombre ou de texte.
-- `Autorisation: true` laisse passer la personne, `false` refuse le passage.
+- Un **passage** est compté à chaque transition porte **ouverte → fermée**.
+- La lecture des messages est **tolérante** :
+  - `id`, `Id` et `ID` sont acceptés, ainsi qu'une valeur `1`, `1.0` ou `"1"` ;
+  - `true`/`false`, `1`/`0` et `"open"`/`"closed"` sont acceptés.
 
-## Fonctionnalités de l'interface
+## Interface
 
-- **Un widget par poste**, jusqu'à 6 postes, affichés dès le démarrage :
-  - trois pastilles EPI : vertes si l'équipement est porté, rouges s'il manque, grises « ? » tant qu'aucune donnée n'est arrivée ;
-  - bordure **verte** si les EPI sont complets, **rouge** s'il en manque, **orange clignotante** en cas de demande critique, **grise** si le poste est hors ligne (aucun message depuis 15 s).
-- **Demande critique** : la Tab5 bipe et affiche les boutons tactiles **AUTORISER** et **REFUSER**. L'appui publie la décision sur `Autorisation_critique`.
-- **Bandeau** en haut de l'écran : postes en ligne, alertes en cours, état du Wi-Fi et du MQTT, dernier événement.
-- **Mode démo** (`DEMO_MODE = true`) : génère de fausses données pour présenter l'interface sans broker ni autres tablettes.
-
-## Contenu du dossier
-
-| Fichier | Rôle |
-|---|---|
-| `Tab5_Admin_EPI/Tab5_Admin_EPI.ino` | Programme Arduino de la tablette administrateur |
-| `simulateur_postes.py` | Script Python qui simule des postes (pour tester sans les autres Tab5) |
-| `TROUBLESHOOTING.md` | Problèmes fréquents et solutions |
+- **Un widget par poste**, jusqu'à 6, affichés dès le démarrage. Chaque widget montre :
+  - les EPI (pastilles vertes, rouges, ou grises « ? ») ;
+  - l'état de la porte ;
+  - le nombre de passages et de détections ;
+  - le dernier ordre de l'administrateur.
+- **La bordure** change de couleur :
+  - **verte** si les EPI sont complets ;
+  - **rouge** s'il en manque ;
+  - **orange clignotante** en cas de demande critique, avec les boutons **AUTORISER** et **REFUSER** ;
+  - **grise** si le poste est hors ligne.
+- **Le bandeau** du haut affiche les postes en ligne, les alertes, le total des passages, l'état du Wi-Fi et du MQTT, et le dernier événement.
+- **Le mode démo** (`DEMO_MODE = true`) génère de fausses données, sans réseau.
 
 ## Installation (Arduino IDE 2.x)
 
-1. **Fichier → Préférences → URL de gestionnaire de cartes supplémentaires** :
-   `https://static-cdn.m5stack.com/resource/arduino/package_m5stack_index.json`
-2. **Outils → Carte → Gestionnaire de cartes** : installer **M5Stack**, version 3.2.2 ou plus récente.
-3. **Gérer les bibliothèques** : installer **M5Unified**, **M5GFX**, **PubSubClient** (Nick O'Leary) et **ArduinoJson** (v7).
-4. Ouvrir `Tab5_Admin_EPI/Tab5_Admin_EPI.ino`.
-5. **Outils → Carte → M5Stack → M5Tab5**, puis choisir le port COM.
-6. Passer en mode téléchargement : appui long (environ 2 s) sur **reset**, jusqu'à ce que la LED verte clignote vite.
-7. Cliquer sur **Téléverser**, puis appuyer une fois sur reset.
+1. Ajoute l'URL du gestionnaire de cartes : `https://static-cdn.m5stack.com/resource/arduino/package_m5stack_index.json`
+2. Dans le gestionnaire de cartes, installe **M5Stack** (version 3.2.2 ou plus récente).
+3. Installe les bibliothèques **M5Unified**, **M5GFX**, **PubSubClient** et **ArduinoJson** (v7).
+4. Choisis la carte **M5Tab5** et le bon port COM.
+5. Passe la tablette en mode téléchargement : appui long sur reset jusqu'à ce que la LED verte clignote vite.
+6. Clique sur **Téléverser**.
 
 ## Configuration
 
-En haut du fichier `.ino` :
+En haut de `Tab5_Admin_EPI.ino` :
 
 ```cpp
-const char* WIFI_SSID = "NOM_DU_WIFI";        // réseau 2,4 GHz uniquement
-const char* WIFI_PASS = "MOT_DE_PASSE";
-const char* MQTT_HOST = "172.20.10.2";        // IP du PC qui fait tourner Mosquitto
-const char* TOPIC_DETECTION    = "Detection";
-const char* TOPIC_DEMANDE      = "Demande_critique";
-const char* TOPIC_AUTORISATION = "Autorisation_critique";
-const char* POSTES_PREVUS[] = { "1", "2", "3", "4", "5", "6" };
-const bool  DEMO_MODE = false;
+const char* WIFI_SSID  = "MON_WIFI";
+const char* WIFI_PASS  = "MON_MOT_DE_PASSE";
+const char* MQTT_HOST  = "172.20.10.2";
+const char* MQTT_USER  = "UTILISATEUR_MQTT";   // identifiants du nœud aedes
+const char* MQTT_PASSW = "MOT_DE_PASSE_MQTT";
+const bool  DEMO_MODE    = false;
+const bool  DEBUG_SERIAL = false;   // true = messages dans le moniteur série
 ```
 
-> ⚠️ Ne jamais pousser un vrai mot de passe Wi-Fi sur GitHub.
+> ⚠️ Remplace les valeurs **localement** et ne pousse jamais les vrais mots de passe sur ce dépôt public.
 
-## Broker Mosquitto (sur le PC)
+## Sécurité
 
-1. Installer Mosquitto depuis https://mosquitto.org/download
-2. Ajouter dans `mosquitto.conf` :
-   ```
-   listener 1883 0.0.0.0
-   allow_anonymous true
-   ```
-3. Redémarrer le service, dans une invite de commande en administrateur :
-   `net stop mosquitto` puis `net start mosquitto`
-4. Ouvrir le port dans le pare-feu, toujours en administrateur :
-   ```
-   netsh advfirewall firewall add rule name="Mosquitto" dir=in action=allow protocol=TCP localport=1883
-   ```
+- Le broker (nœud aedes de Node-RED) exige un **nom d'utilisateur et un mot de passe** (onglet Security du nœud).
+- Une connexion sans ces identifiants est refusée.
+- **Limites** :
+  - le compte est commun à tous les appareils ;
+  - il n'y a pas de contrôle des droits par topic (ACL) ;
+  - il n'y a pas de chiffrement TLS.
 
 ## Tester
 
-**Voir les décisions de l'admin :**
 ```
-mosquitto_sub -h 172.20.10.2 -t Autorisation_critique -v
-```
-
-**Simuler un poste :**
-```
-mosquitto_pub -h 172.20.10.2 -t Detection -m "{\"id\":1,\"Detection\":{\"Casque\":true,\"Gilet\":false,\"Chaussures\":true}}"
-mosquitto_pub -h 172.20.10.2 -t Demande_critique -m "{\"id\":1,\"Bouton\":true}"
+mosquitto_pub -h 172.20.10.2 -u <user> -P <mdp> -t Detection -m "{\"id\":1,\"Detection\":{\"Casque\":true,\"Gilet\":false,\"Chaussures\":true}}"
+mosquitto_pub -h 172.20.10.2 -u <user> -P <mdp> -t demande   -m "{\"id\":1,\"Bouton\":true}"
+mosquitto_pub -h 172.20.10.2 -u <user> -P <mdp> -t DoorState -m "{\"id\":1,\"State\":true}"
+mosquitto_pub -h 172.20.10.2 -u <user> -P <mdp> -t DoorState -m "{\"id\":1,\"State\":false}"
 ```
 
-**Simuler plusieurs postes avec le script Python :**
-```
-pip install paho-mqtt
-python simulateur_postes.py --broker 172.20.10.2
-```
+Après les deux messages `DoorState`, le poste 1 affiche « Passages : 1 ».
+
+Pour voir les décisions de l'admin : `mosquitto_sub -h 172.20.10.2 -u <user> -P <mdp> -t autorisation -v`
