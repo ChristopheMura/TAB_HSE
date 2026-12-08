@@ -3,11 +3,12 @@
  *  Tab5_Admin_EPI.ino  —  Tablette ADMINISTRATEUR (M5Stack Tab5 / ESP32-P4)
  * ============================================================================
  *  Rôle :
- *   - Lit (subscriber) les topics "Detection" et "Demande_critique"
- *     publiés par les Tab5 postes
+ *   - Lit (subscriber) les topics "Detection", "demande" et "DoorState"
+ *     publiés par les Tab5 postes et la porte
  *   - Affiche un widget par poste (jusqu'à 6) avec ses EPI en temps réel
  *   - Quand un poste envoie Bouton = true, affiche AUTORISER / REFUSER
- *     et publie (publisher) la décision sur "Autorisation_critique"
+ *     et publie (publisher) la décision sur "autorisation"
+ *   - Compte les passages (porte ouverte puis fermée)
  *
  *  Arduino IDE :
  *   - Carte : M5Stack > M5Tab5   (board manager M5Stack >= 3.2.2)
@@ -21,11 +22,15 @@
  *       { "id": 1,
  *         "Detection": { "Casque": true, "Gilet": false, "Chaussures": true } }
  *
- *  2) Demande_critique        -> LU
+ *  2) demande                 -> LU
  *       { "id": 1, "Bouton": true }
  *
- *  3) Autorisation_critique   -> ÉCRIT par l'admin
+ *  3) autorisation            -> ÉCRIT par l'admin
  *       { "id": 1, "Autorisation": true }
+ *
+ *  4) DoorState               -> LU
+ *       { "id": 1, "State": true }      // true = porte ouverte, false = fermée
+ *     Un passage est compté à chaque transition ouverte -> fermée.
  * ============================================================================
  */
 
@@ -35,17 +40,18 @@
 #include <ArduinoJson.h>
 
 // ============================ CONFIGURATION ==================================
-const char* WIFI_SSID   = "MON_WIFI";
-const char* WIFI_PASS   = "MON_MOT_DE_PASSE";
+const char* WIFI_SSID   = "MON_WIFI";          // à remplacer localement
+const char* WIFI_PASS   = "MON_MOT_DE_PASSE";  // ne jamais pousser le vrai sur GitHub
 
 const char* MQTT_HOST   = "172.20.10.2";    // IP du broker (PC avec Mosquitto)
 const uint16_t MQTT_PORT = 1883;
-const char* MQTT_USER   = "";               // laisser "" si pas d'authentification
-const char* MQTT_PASSW  = "";
+const char* MQTT_USER   = "UTILISATEUR_MQTT";  // identifiant du nœud aedes (Node-RED)
+const char* MQTT_PASSW  = "MOT_DE_PASSE_MQTT";
 
 const char* TOPIC_DETECTION    = "Detection";              // lu
-const char* TOPIC_DEMANDE      = "Demande_critique";       // lu
-const char* TOPIC_AUTORISATION = "Autorisation_critique";  // publié
+const char* TOPIC_DEMANDE      = "demande";       // lu
+const char* TOPIC_AUTORISATION = "autorisation";  // publié
+const char* TOPIC_DOOR         = "DoorState";              // lu : état de la porte
 
 // Postes affichés dès le démarrage, même sans aucun message du broker
 const char* POSTES_PREVUS[] = { "1", "2", "3", "4", "5", "6" };
@@ -55,6 +61,11 @@ const char* POSTES_PREVUS[] = { "1", "2", "3", "4", "5", "6" };
 const bool DEMO_MODE = false;
 
 const uint32_t OFFLINE_MS = 15000;          // poste "hors ligne" si muet > 15 s
+
+// true = affiche chaque message MQTT dans le moniteur série (debug).
+// false = plus rapide : l'écriture série ralentit la Tab5 quand les messages sont nombreux.
+const bool DEBUG_SERIAL = false;
+#define LOG(...) do { if (DEBUG_SERIAL) Serial.printf(__VA_ARGS__); } while (0)
 // =============================================================================
 
 // Liaison SDIO vers l'ESP32-C6 (Wi-Fi) de la Tab5 — broches officielles M5Stack
@@ -90,6 +101,10 @@ struct TabState {
   bool     critique   = false;   // Bouton = true reçu, décision en attente
   uint32_t lastSeen   = 0;
   uint32_t nbDetect   = 0;
+  bool     seen       = false;   // au moins un message reçu (tous topics)
+  bool     doorKnown  = false;   // au moins un DoorState reçu
+  bool     doorOpen   = false;   // true = porte ouverte
+  uint32_t nbPassages = 0;       // nombre de cycles ouverte -> fermée
   int8_t   decision   = -1;      // -1 aucune, 0 refusé, 1 autorisé
   bool     dirty      = true;
 };
@@ -117,6 +132,7 @@ bool     blinkState = false;
 uint32_t lastBlink  = 0;
 uint32_t lastSecond = 0;
 String   lastLog    = "Demarrage...";
+uint32_t totalPassages = 0;     // tous postes confondus
 
 // =============================================================================
 //  Gestion des postes
@@ -141,18 +157,51 @@ void cardOrigin(int i, int& x, int& y) {
 // =============================================================================
 //  Lecture JSON (tolérante : "id" nombre ou texte, majuscules ou minuscules)
 // =============================================================================
+// Cherche une clé sans tenir compte des majuscules ni des espaces autour
+// ("id", "Id", "ID", " id "...). Regarde aussi un niveau plus bas
+// (ex : {"DoorState":{"id":1,"State":true}}).
+JsonVariant findKey(JsonVariant obj, const char* key, int depth = 0) {
+  if (!obj.is<JsonObject>()) return JsonVariant();
+  for (JsonPair kv : obj.as<JsonObject>()) {
+    String k = kv.key().c_str();
+    k.trim();
+    if (k.equalsIgnoreCase(key)) return kv.value();
+  }
+  if (depth == 0) {
+    for (JsonPair kv : obj.as<JsonObject>()) {
+      JsonVariant v = findKey(kv.value(), key, 1);
+      if (!v.isNull()) return v;
+    }
+  }
+  return JsonVariant();
+}
+
+// id accepté sous forme de nombre entier (1), décimal (1.0) ou texte ("1")
 String readId(JsonDocument& d) {
-  JsonVariant v = d["id"];
-  if (v.isNull()) v = d["ID"];
-  if (v.is<int>())         return String(v.as<int>());
-  if (v.is<const char*>()) return String(v.as<const char*>());
+  JsonVariant v = findKey(d.as<JsonVariant>(), "id");
+  if (v.isNull()) return "";
+  if (v.is<long>())        return String(v.as<long>());
+  if (v.is<double>())      return String((long)v.as<double>());
+  if (v.is<const char*>()) { String s = v.as<const char*>(); s.trim(); return s; }
   return "";
 }
 
-bool readBool(JsonVariant obj, const char* k1, const char* k2) {
-  if (obj[k1].is<bool>()) return obj[k1].as<bool>();
-  if (obj[k2].is<bool>()) return obj[k2].as<bool>();
+// Booléen accepté sous forme true/false, 1/0, "true"/"false", "open"/"closed"...
+bool toBool(JsonVariant v, bool& out) {
+  if (v.is<bool>())   { out = v.as<bool>(); return true; }
+  if (v.is<long>())   { out = v.as<long>() != 0; return true; }
+  if (v.is<const char*>()) {
+    String s = v.as<const char*>(); s.trim(); s.toLowerCase();
+    if (s == "true"  || s == "1" || s == "open"   || s == "ouverte" || s == "ouvert") { out = true;  return true; }
+    if (s == "false" || s == "0" || s == "closed" || s == "fermee"  || s == "ferme")  { out = false; return true; }
+  }
   return false;
+}
+
+bool readBool(JsonVariant obj, const char* k1, const char* /*k2*/) {
+  bool b = false;
+  toBool(findKey(obj, k1), b);
+  return b;
 }
 
 // =============================================================================
@@ -166,6 +215,16 @@ void handleDetection(TabState* t, JsonVariant det) {
   t->nbDetect++;
 }
 
+// Compte un passage quand la porte passe de OUVERTE à FERMÉE
+void handleDoor(TabState* t, bool open) {
+  if (t->doorKnown && t->doorOpen && !open) {
+    t->nbPassages++;
+    totalPassages++;
+  }
+  t->doorOpen  = open;
+  t->doorKnown = true;
+}
+
 void handleDemande(TabState* t, bool bouton) {
   if (bouton && !t->critique) {               // nouvelle demande -> bip
     t->decision = -1;
@@ -174,46 +233,70 @@ void handleDemande(TabState* t, bool bouton) {
   t->critique = bouton;
 }
 
+// Copie le message brut (pas terminé par \0) dans une String, pour l'afficher
+String payloadToString(const byte* payload, unsigned int len) {
+  String out;
+  out.reserve(len);
+  for (unsigned int i = 0; i < len; i++) out += (char)payload[i];
+  return out;
+}
+
 void onMqttMessage(char* topic, byte* payload, unsigned int len) {
+  LOG("[MQTT] <- %s : %.*s\n", topic, (int)len, (const char*)payload);
   JsonDocument doc;
   if (deserializeJson(doc, payload, len)) {
-    Serial.printf("[MQTT] JSON invalide sur %s\n", topic);
+    LOG("[MQTT] JSON invalide sur %s\n", topic);
     lastLog = String("JSON invalide sur ") + topic;
     return;
   }
 
   String id = readId(doc);
   if (id.isEmpty()) {
-    Serial.printf("[MQTT] Pas de champ \"id\" sur %s\n", topic);
-    lastLog = String("Pas d'id sur ") + topic;
+    String brut = payloadToString(payload, len);
+    LOG("[MQTT] Pas de champ \"id\" sur %s : %s\n", topic, brut.c_str());
+    lastLog = String("Pas d'id sur ") + topic + " : " + brut.substring(0, 60);
     return;
   }
 
   TabState* t = getTab(id.c_str());
-  if (!t) { Serial.println("[MQTT] Trop de postes (MAX_TABS)"); return; }
+  if (!t) { LOG("[MQTT] Trop de postes (MAX_TABS)\n"); return; }
 
   if (strcmp(topic, TOPIC_DETECTION) == 0) {
     // Format attendu : { "id":1, "Detection": { "Casque":.., "Gilet":.., "Chaussures":.. } }
     JsonVariant det = doc["Detection"];
     if (det.isNull()) det = doc.as<JsonVariant>();   // accepte aussi les clés à la racine
     handleDetection(t, det);
-    Serial.printf("[MQTT] Detection id=%s casque=%d gilet=%d chaussures=%d\n",
+    LOG("[MQTT] Detection id=%s casque=%d gilet=%d chaussures=%d\n",
                   id.c_str(), t->casque, t->gilet, t->chaussures);
   }
   else if (strcmp(topic, TOPIC_DEMANDE) == 0) {
     // Format attendu : { "id":1, "Bouton": true }
     bool bouton = readBool(doc.as<JsonVariant>(), "Bouton", "bouton");
     handleDemande(t, bouton);
-    Serial.printf("[MQTT] Demande id=%s bouton=%d\n", id.c_str(), bouton);
+    LOG("[MQTT] Demande id=%s bouton=%d\n", id.c_str(), bouton);
+  }
+  else if (strcmp(topic, TOPIC_DOOR) == 0) {
+    // Format attendu : { "id":1, "State": true }   (true = ouverte)
+    bool open;
+    if (!toBool(findKey(doc.as<JsonVariant>(), "State"), open)) {
+      String brut = payloadToString(payload, len);
+      LOG("[MQTT] DoorState sans State lisible : %s\n", brut.c_str());
+      lastLog = "DoorState sans State : " + brut.substring(0, 60);
+      return;
+    }
+    handleDoor(t, open);
+    LOG("[MQTT] DoorState id=%s porte=%s passages=%lu\n", id.c_str(),
+                  open ? "OUVERTE" : "FERMEE", (unsigned long)t->nbPassages);
   }
   else return;
 
+  t->seen     = true;
   t->lastSeen = millis();
   t->dirty    = true;
   lastLog = String("Recu ") + topic + " id=" + id;
 }
 
-// Publie sur Autorisation_critique : { "id": 1, "Autorisation": true/false }
+// Publie sur autorisation : { "id": 1, "Autorisation": true/false }
 void sendCommand(TabState& t, bool autoriser) {
   JsonDocument doc;
   char* end;
@@ -236,7 +319,7 @@ void sendCommand(TabState& t, bool autoriser) {
     lastLog = "Echec envoi (MQTT deconnecte ?)";
   }
   t.dirty = true;
-  Serial.printf("[CMD] %s %s %s\n", TOPIC_AUTORISATION, buf, ok ? "OK" : "ECHEC");
+  LOG("[CMD] %s %s %s\n", TOPIC_AUTORISATION, buf, ok ? "OK" : "ECHEC");
 }
 
 void ensureConnections() {
@@ -268,7 +351,8 @@ void ensureConnections() {
     if (ok) {
       mqtt.subscribe(TOPIC_DETECTION);
       mqtt.subscribe(TOPIC_DEMANDE);
-      lastLog = String("Abonne a ") + TOPIC_DETECTION + " et " + TOPIC_DEMANDE;
+      mqtt.subscribe(TOPIC_DOOR);
+      lastLog = String("Abonne a ") + TOPIC_DETECTION + ", " + TOPIC_DEMANDE + ", " + TOPIC_DOOR;
     } else {
       lastLog = "MQTT erreur rc=" + String(mqtt.state());
     }
@@ -296,6 +380,10 @@ void demoTick() {
 
   bool complet = t.casque && t.gilet && t.chaussures;
   if (!complet && random(100) > 50) handleDemande(&t, true);
+  // Porte : si ouverte -> se referme (passage compté), sinon s'ouvre si EPI complets
+  if (t.doorOpen)     handleDoor(&t, false);
+  else if (complet)   handleDoor(&t, true);
+  t.seen = true;
 
   t.lastSeen = millis();
   t.dirty = true;
@@ -330,7 +418,7 @@ void drawCard(int i) {
   TabState& t = tabs[i];
   M5Canvas& s = cardSpr;
   uint32_t now = millis();
-  bool online = t.hasData && (now - t.lastSeen < OFFLINE_MS);
+  bool online = t.seen && (now - t.lastSeen < OFFLINE_MS);
   bool epiOk  = t.casque && t.gilet && t.chaussures;
 
   uint32_t border;
@@ -352,7 +440,7 @@ void drawCard(int i) {
   s.setFont(&fonts::FreeSans9pt7b);
   s.setTextColor(COL_SUBTEXT);
   s.setTextDatum(middle_right);
-  s.drawString(online ? "en ligne" : (t.hasData ? "hors ligne" : "aucune donnee"),
+  s.drawString(online ? "en ligne" : (t.seen ? "hors ligne" : "aucune donnee"),
                CARD_W - 44, 32);
 
   // --- Résumé EPI ---
@@ -375,18 +463,27 @@ void drawCard(int i) {
     s.setTextColor(blinkState ? COL_ORANGE : COL_TEXT);
     s.setTextDatum(top_center);
     s.drawString("! DEMANDE CRITIQUE", CARD_W / 2, 162);
+    s.setFont(&fonts::FreeSans9pt7b);
+    s.setTextColor(COL_SUBTEXT);
+    s.drawString(String("Porte : ") + (!t.doorKnown ? "?" : (t.doorOpen ? "OUVERTE" : "FERMEE"))
+                 + "  |  Passages : " + String(t.nbPassages), CARD_W / 2, 192);
     drawButton(s, btnOk, "AUTORISER", COL_GREEN);
     drawButton(s, btnNo, "REFUSER",   COL_RED);
   } else {
+    // Porte
+    s.setTextDatum(top_left);
+    s.setFont(&fonts::FreeSansBold12pt7b);
+    if (!t.doorKnown)    { s.setTextColor(COL_GREY);   s.drawString("Porte : ?",       20, 166); }
+    else if (t.doorOpen) { s.setTextColor(COL_ORANGE); s.drawString("Porte : OUVERTE", 20, 166); }
+    else                 { s.setTextColor(COL_TEXT);   s.drawString("Porte : FERMEE",  20, 166); }
+
     s.setFont(&fonts::FreeSans12pt7b);
     s.setTextColor(COL_SUBTEXT);
-    s.setTextDatum(top_left);
-    s.drawString("Detections : " + String(t.nbDetect), 20, 166);
-    if (t.hasData)
-      s.drawString("Derniere info : il y a " + String((now - t.lastSeen) / 1000) + " s", 20, 198);
+    s.drawString("Passages : " + String(t.nbPassages) + "   Detections : " + String(t.nbDetect), 20, 198);
+    if (t.seen)
+      s.drawString("Derniere info : il y a " + String((now - t.lastSeen) / 1000) + " s", 20, 230);
     else
-      s.drawString("Derniere info : --", 20, 198);
-    s.drawString("Demande critique : non", 20, 230);
+      s.drawString("Derniere info : --", 20, 230);
     if (t.decision >= 0) {
       s.setTextColor(t.decision ? COL_GREEN : COL_RED);
       s.drawString(t.decision ? "Dernier ordre : AUTORISE"
@@ -404,13 +501,13 @@ void drawHeader() {
   s.fillSprite(COL_HEADER);
 
   s.setTextDatum(middle_left);
-  s.setFont(&fonts::FreeSansBold18pt7b);
+  s.setFont(SCR_W < 1000 ? &fonts::FreeSansBold12pt7b : &fonts::FreeSansBold18pt7b);  // portrait : titre plus petit
   s.setTextColor(COL_TEXT);
   s.drawString(DEMO_MODE ? "Supervision EPI - DEMO" : "Supervision EPI - Admin",
                MARGIN, HEADER_H / 2);
 
   int online = 0, alerts = 0;
-  for (auto& t : tabs) if (t.hasData && millis() - t.lastSeen < OFFLINE_MS) {
+  for (auto& t : tabs) if (t.seen && millis() - t.lastSeen < OFFLINE_MS) {
     online++; if (t.critique) alerts++;
   }
 
@@ -422,7 +519,8 @@ void drawHeader() {
   int x = SCR_W - MARGIN;
 
   s.setTextColor(alerts ? COL_ORANGE : COL_TEXT);
-  s.drawString("En ligne : " + String(online) + "   Alertes : " + String(alerts), x, 22);
+  s.drawString("En ligne : " + String(online) + "   Alertes : " + String(alerts)
+               + "   Passages : " + String(totalPassages), x, 22);
 
   s.setFont(&fonts::FreeSans9pt7b);
   s.setTextColor(wifiOk && mqttOk ? COL_GREEN : COL_RED);
@@ -505,7 +603,14 @@ void loop() {
   M5.update();
 
   if (DEMO_MODE) demoTick();
-  else { ensureConnections(); mqtt.loop(); }
+  else {
+    ensureConnections();
+    // PubSubClient ne lit qu'UN message par appel de loop() :
+    // on vide toute la file en attente avant de redessiner l'écran
+    mqtt.loop();
+    int n = 0;
+    while (net.available() > 0 && n++ < 100) mqtt.loop();
+  }
 
   auto d = M5.Touch.getDetail();
   if (d.wasPressed()) handleTouch(d.x, d.y);
@@ -520,11 +625,11 @@ void loop() {
 
   if (now - lastSecond > 1000) {
     lastSecond = now;
-    for (auto& t : tabs) if (t.used) t.dirty = true;
+    for (auto& t : tabs) if (t.seen) t.dirty = true;   // les autres ne changent pas
     drawHeader();
   }
 
   for (int i = 0; i < MAX_TABS; i++) if (tabs[i].dirty) drawCard(i);
 
-  delay(5);
+  delay(1);
 }
