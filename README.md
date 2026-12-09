@@ -375,3 +375,30 @@ Règles :
 - esp_hosted (réglage Tab5) : https://github.com/espressif/esp-hosted-mcu
 - Bug Core 6.2.0.post1 : https://github.com/pioarduino/platform-espressif32/issues/563
 - Doc M5Stack Tab5 (brochage) : https://docs.m5stack.com/en/core/Tab5
+
+---
+
+## Tester le système sur un autre réseau LAN
+
+Les paramètres réseau sont dans le fichier **`net_config.h`** (même dossier que `net.c`). Pour tester sur un autre réseau, modifie ces lignes :
+
+| Macro | À mettre |
+|---|---|
+| `NET_WIFI_SSID` | le nom (SSID) du nouveau réseau Wi-Fi |
+| `NET_WIFI_PASSWORD` | le mot de passe de ce réseau |
+| `NET_MQTT_URI` | `mqtt://<IP du PC qui héberge le broker>:1883`. L'adresse IP change d'un réseau à l'autre |
+
+`NET_MQTT_USER` et `NET_MQTT_PASS` restent inchangés, tant que le broker (Node-RED / aedes) utilise les mêmes identifiants.
+
+Procédure :
+
+1. Modifier `net_config.h`.
+2. Recompiler et reflasher la Tab5 (PlatformIO : *Upload*).
+3. Ouvrir le moniteur série et vérifier la ligne `MQTT connecte a ...`.
+
+Points à vérifier :
+
+- Le réseau doit être en **2,4 GHz** : l'ESP32-C6 de la Tab5 ne gère pas le 5 GHz.
+- Le PC du broker et la Tab5 sont sur le même réseau local.
+- Le port **1883** n'est pas bloqué par le pare-feu du PC.
+- Les autres tablettes (administrateur, porte) doivent utiliser le même réseau et le même broker. Si leur configuration est séparée, la modifier aussi.
